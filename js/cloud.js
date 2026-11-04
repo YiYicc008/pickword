@@ -172,7 +172,7 @@ export function disconnectGist() {
   updateSettings({ lastSyncAt: null });
 }
 
-/** 上传本机数据（覆盖云端） */
+/** 用本机覆盖云端（不读云端，云端原有内容整份丢弃） */
 export async function pushGist() {
   const meta = readMeta();
   if (!meta.token) throw new Error('尚未连接 GitHub');
@@ -196,7 +196,7 @@ export async function pullGist() {
   return { ok: true, data };
 }
 
-/** 立即同步：拉取 → 合并 → 上传 */
+/** 合并同步：拉取 → 合并 → 上传 */
 export async function syncGist() {
   const meta = readMeta();
   if (!meta.token) throw new Error('尚未连接 GitHub');
@@ -217,7 +217,7 @@ export async function syncGist() {
   return { ok: true, merged, created: !meta.gistId, gistId: id };
 }
 
-/** 从云端恢复（整体覆盖本机） */
+/** 用云端覆盖本机（整体替换本机数据） */
 export async function restoreGist() {
   const meta = readMeta();
   if (!meta.token) throw new Error('尚未连接 GitHub');

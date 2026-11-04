@@ -17,8 +17,26 @@ setInterval(() => {
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * 带超时的 fetch。
+ * 之前词典请求没有超时：手机上 api.dictionaryapi.dev 一旦连不通，请求会一直挂着
+ * （浏览器默认要等好几分钟才报错），后面的 AI 补全根本轮不到执行——表现就是「半天不出翻译」。
+ */
+async function fetchWithTimeout(url, timeoutMs, init = {}) {
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, ctrl ? { ...init, signal: ctrl.signal } : init);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Free Dictionary API —— 无需 Key，提供音标、音频、词性、英文释义、同义反义 */
-export async function fetchDictionary(term, { force = false } = {}) {
+export async function fetchDictionary(term, { force = false, timeoutMs = 9000, attempts = 2 } = {}) {
   const k = String(term).toLowerCase();
   const hit = cache[k];
   // 「没收录」只缓存 10 分钟：接口抽风时的失败结论不该长期粘住
@@ -30,9 +48,9 @@ export async function fetchDictionary(term, { force = false } = {}) {
   const url = `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(k)}`;
   let lastErr = null;
   // 这个免费接口偶尔会拒绝并发/被限流，失败时退避重试，避免单词直接留空
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      const res = await fetch(url);
+      const res = await fetchWithTimeout(url, timeoutMs);
       if (res.status === 404) {
         const data = { found: false, reason: 'notfound' };
         cache[k] = { at: Date.now(), data };
@@ -47,7 +65,7 @@ export async function fetchDictionary(term, { force = false } = {}) {
       return data;
     } catch (e) {
       lastErr = e;
-      if (attempt < 2) await wait(600 + attempt * 800);
+      if (attempt < attempts - 1) await wait(600);
     }
   }
   throw lastErr || new Error('词典查询失败');
@@ -163,6 +181,9 @@ function normalizeDictionary(json, term) {
     pos: b.tag,
     def: b.defs[0]?.definition || '',
     example: b.defs[0]?.example || '',
+    // 同一词性下的其它释义一并带上：只给第一条常常是最泛的泛指义，
+    // 例如 bladder 的第一条是「可胀缩的囊状容器」，第二条才是「膀胱」
+    alt: b.defs.slice(1, 4).map((d) => d.definition).filter(Boolean),
     zh: '',
   }));
 
@@ -210,7 +231,7 @@ async function mmGet(url) {
       if (j) return j;
     } catch (e) { /* 落到真实请求 */ }
   }
-  const res = await fetch(url);
+  const res = await fetchWithTimeout(url, 6000);
   if (!res.ok) {
     // MyMemory 的免费额度按次计，短时间内请求太多会直接 429
     if (res.status === 429) rateLimitedAt = Date.now();
@@ -281,7 +302,11 @@ export async function translateSenses(term, senses, aiClient = null) {
 
   if (aiClient) {
     try {
-      const arr = await aiClient.translateSenses(term, list);
+      // AI 迟迟不回时不要一直等：6 秒后先用免费接口把中文顶上来
+      const arr = await Promise.race([
+        aiClient.translateSenses(term, list),
+        wait(6000).then(() => null),
+      ]);
       if (Array.isArray(arr)) {
         list.forEach((s, i) => {
           const z = sanitizeZh(arr[i] || '', 30);
@@ -361,7 +386,7 @@ export function orderMeanings(glosses, senses) {
 
 // 整词缓存：音标+义项+常见中文意思。MyMemory 免费额度很小（超了直接 429），
 // 没有这层缓存的话每次重新获取都要把整本词重翻一遍，额度几分钟就用光。
-const ENRICH_KEY = 'vn.enrich.cache.v1';
+const ENRICH_KEY = 'vn.enrich.cache.v2';
 let enrichCache = {};
 try { enrichCache = JSON.parse(localStorage.getItem(ENRICH_KEY) || '{}'); } catch { enrichCache = {}; }
 let enrichDirty = false;
@@ -372,7 +397,7 @@ setInterval(() => {
 }, 5000);
 
 /** 组合：一次性取回一个单词的全部展示信息 */
-export async function enrichTerm(term, { aiClient = null, useDictApi = true, force = false } = {}) {
+export async function enrichTerm(term, { aiClient = null, useDictApi = true, force = false, glossPromise = null } = {}) {
   const ck = String(term || '').trim().toLowerCase();
   const hit = enrichCache[ck];
   if (!force && hit && Date.now() - hit.at < CACHE_TTL && hit.data
@@ -380,41 +405,81 @@ export async function enrichTerm(term, { aiClient = null, useDictApi = true, for
     return { ...hit.data, senses: (hit.data.senses || []).map((x) => ({ ...x })) };
   }
 
-  let dict = { found: false, phonetic: '', audio: '', pos: [], senses: [] };
   let failed = false;
-  if (useDictApi) {
-    try {
-      dict = await fetchDictionary(term, { force });
-    } catch (e) {
-      console.warn('[dict]', e);
-      failed = true;
-    }
+  // 词典请求：配了 AI 时不必死等它（它只是英文义项的来源），6 秒一次、不重试；
+  // 没配 AI 时它是唯一来源，给足时间 —— 但两种情况都有上限，以前这里一点超时都没有。
+  const dictPromise = (useDictApi
+    ? fetchDictionary(term, aiClient ? { force, timeoutMs: 6000, attempts: 1 } : { force })
+    : Promise.resolve(null)
+  ).catch((e) => {
+    console.warn('[dict]', e);
+    failed = true;
+    return null;
+  });
+
+  // 词典 2.5 秒还没回来，就让 AI 同时补一份：谁先到用谁，不再「等词典失败才调 AI」
+  let filled = null;
+  let aiFirst = false;
+  if (aiClient) {
+    filled = await Promise.race([
+      dictPromise.then(() => null),
+      wait(2500).then(() => aiClient.describeWord(term, '').catch(() => null)),
+    ]);
+    aiFirst = Boolean(filled);
   }
+  const dictRes = await dictPromise;
+  const dict = dictRes || { found: false, phonetic: '', audio: '', pos: [], senses: [] };
 
   let senses = Array.isArray(dict.senses) ? dict.senses : [];
+  let phonetic = dict.phonetic || '';
 
-  // 词典没收录 / 请求失败时，若配了 AI 就让它补词性、音标与义项
-  if ((!senses.length || !dict.phonetic) && aiClient) {
-    try {
-      const filled = await aiClient.describeWord(term, dict.phonetic || '');
-      if (filled) {
-        if (!dict.phonetic && filled.phonetic) dict.phonetic = filled.phonetic;
-        if (!senses.length && Array.isArray(filled.senses)) {
-          senses = filled.senses.map((s) => ({ pos: s.pos || '', def: s.def || '', zh: s.zh || '', example: '' }));
-        }
-      }
-    } catch (e) {
-      console.warn('[enrich] AI 补全失败', e);
-    }
+  // 词典没收录 / 查不到音标时，用 AI 那份补
+  if (aiClient && !filled && (!senses.length || !phonetic)) {
+    filled = await aiClient.describeWord(term, phonetic).catch(() => null);
   }
 
-  if (senses.length) {
+  const aiSenses = filled && Array.isArray(filled.senses)
+    ? filled.senses
+        .map((s) => ({ pos: s.pos || '', def: s.def || '', zh: s.zh || '', example: '', fromAI: Boolean(s.zh) }))
+        .filter((s) => s.zh || s.def)
+    : [];
+
+  if (filled) {
+    if (!phonetic && filled.phonetic) phonetic = filled.phonetic;
+    // AI 先回来的（词典慢或超时）直接用它这套带中文的义项，省掉再一次翻译请求；
+    // 词典先回来时仍以词典义项为准，只让 AI 把中文补上。
+    if (aiSenses.length && (aiFirst || !senses.length)) senses = aiSenses;
+  }
+
+  // 只有缺中文的义项才需要翻译
+  if (senses.length && senses.some((s) => !s.zh)) {
     senses = await translateSenses(term, senses, aiClient);
   }
 
-  // 「常见意思」这一行：配了 AI 就用 AI 给的短释义；否则用 MyMemory 的译法（按常见度排）
+  // AI 只给了义项、没给词性列表时，用义项本身撑起 pos，免得被一直当成「缺词性」
+  let pos = dict.pos || [];
+  if (!pos.length && senses.length) {
+    pos = senses.filter((s) => s.pos).map((s) => ({
+      tag: s.pos, defs: s.def ? [{ definition: s.def }] : [], synonyms: [], antonyms: [],
+    }));
+  }
+
+  // 「常见意思」这一行：优先用整词译法（bladder → 膀胱），它才是这个词本身的意思；
+  // 拿不到再用 AI 的义项中文，最后才用 MyMemory。
   let meaningZh = '';
-  if (senses.some((s) => s.fromAI && s.zh)) {
+  let wordGloss = '';
+  if (aiClient) {
+    try {
+      const raw = await Promise.race([
+        glossPromise || aiClient.translateWord(term).catch(() => ''),
+        wait(5000).then(() => ''),
+      ]);
+      wordGloss = sanitizeZh(raw, 40);
+    } catch (e) { wordGloss = ''; }
+  }
+  if (wordGloss) {
+    meaningZh = wordGloss;
+  } else if (senses.some((s) => s.fromAI && s.zh)) {
     meaningZh = senses.map((s) => s.zh).filter(Boolean).slice(0, 3).join('；');
   } else {
     let glosses = [];
@@ -424,9 +489,9 @@ export async function enrichTerm(term, { aiClient = null, useDictApi = true, for
   }
 
   const result = {
-    phonetic: dict.phonetic || '',
+    phonetic,
     audio: dict.audio || '',
-    pos: dict.pos || [],
+    pos,
     senses,
     meaningZh,
     enrichState: failed ? 'failed' : senses.length ? 'done' : dict.found ? 'partial' : 'notfound',

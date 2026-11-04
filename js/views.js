@@ -15,7 +15,7 @@ import { openAddWordDialog } from './entry.js';
 import { PROVIDERS, hasAI, testConnection, translateWord, translateSenses, describeWord } from './ai.js';
 import {
   syncNow, pullRemote, pushOverride, signIn, signUp, signInAnon, signOut,
-  authSummary, syncConfig, SYNC_SQL,
+  authSummary, readAuth, syncConfig, SYNC_SQL,
 } from './sync.js';
 
 import { posAbbr, posTag, posClass, weightClass, sensesSig } from './format.js';
@@ -153,6 +153,56 @@ export function openBookDialog(book = null) {
   }
 }
 
+/* ==================== 一键云同步 ==================== */
+
+/** 当前「已经开通」的云同步服务：Gist 已连接 / Supabase 已配置并登录 */
+function cloudSyncTargets() {
+  const list = [];
+  if (gistState().connected) list.push({ key: 'gist', label: 'GitHub Gist' });
+  const cfg = syncConfig();
+  if (cfg.ready && readAuth()) list.push({ key: 'supabase', label: 'Supabase' });
+  return list;
+}
+
+/** 一键同步：对每个已开通的服务各做一次「合并同步」（拉取 → 合并 → 覆盖云端） */
+async function runCloudSync(btn) {
+  const targets = cloudSyncTargets();
+  if (!targets.length) {
+    toast('还没有配置云同步，可到左侧「云服务」里开通', 'default', 3600);
+    return;
+  }
+  const old = btn.innerHTML;
+  btn.disabled = true;
+  btn.classList.add('syncing');
+  btn.innerHTML = icon('refresh', 15) + '<span>同步中…</span>';
+  const done = [];
+  const failed = [];
+  for (const t of targets) {
+    try {
+      if (t.key === 'gist') {
+        await syncGist();
+      } else {
+        const r = await syncNow();
+        if (r && r.ok === false) throw new Error(r.message || '同步未完成');
+      }
+      done.push(t.label);
+    } catch (e) {
+      failed.push(`${t.label}：${String((e && e.message) || e).slice(0, 48)}`);
+    }
+  }
+  btn.disabled = false;
+  btn.classList.remove('syncing');
+  btn.innerHTML = old;
+  if (done.length) renderAfterDataChange();
+  if (!failed.length) {
+    toast(`已同步：${done.join(' · ')}`, 'success', 2600);
+  } else if (done.length) {
+    toast(`已同步 ${done.join('、')}；${failed.join('；')}`, 'default', 4500);
+  } else {
+    toast(`同步失败：${failed.join('；')}`, 'error', 4500);
+  }
+}
+
 /* ==================== 顶部 ==================== */
 
 export function renderTopbar() {
@@ -188,6 +238,31 @@ export function renderTopbar() {
   topbar.appendChild(titleWrap);
 
   const actions = el('div', { class: 'topbar-actions' });
+
+  // 一键云同步：始终显示；未开通任何云服务时灰显，点击引导去开通
+  const syncTargets = cloudSyncTargets();
+  const syncReady = syncTargets.length > 0;
+  const syncAllBtn = el('button', {
+    class: `btn btn-quiet${syncReady ? '' : ' is-disabled'}`,
+    id: 'btn-sync-all',
+    title: syncReady
+      ? `一键同步（${syncTargets.map((t) => t.label).join(' + ')}）`
+      : '尚未开通云服务：点击查看如何开通',
+    'aria-label': '一键云同步',
+    'aria-disabled': String(!syncReady),
+  });
+  syncAllBtn.innerHTML = icon('sync', 15) + '<span>一键同步</span>';
+  syncAllBtn.addEventListener('click', () => {
+    if (!cloudSyncTargets().length) {
+      toast('还没有开通云服务：先连接 GitHub Gist，或登录 Supabase 后再用', 'default', 4200);
+      openCloudDialog();
+      return;
+    }
+    syncAllBtn.classList.remove('is-disabled');
+    syncAllBtn.setAttribute('aria-disabled', 'false');
+    runCloudSync(syncAllBtn);
+  });
+  actions.appendChild(syncAllBtn);
 
   const seg = el('div', { class: 'segmented', role: 'tablist' });
   const mkTab = (key, label, iconName) => {
@@ -631,6 +706,10 @@ function renderRow({ entry, word }) {
   const commonParts = String(word.meaningZh || '').split('；').map((x) => x.trim()).filter(Boolean);
   const senseZhList = senses.map((s) => s.zh || '').filter(Boolean);
   const alignedWithSenses = commonParts.some((g) => senseZhList.some((z) => z.includes(g)));
+  // 状态要写清楚：正在取、取失败、还是压根没取，别只写「待补充」让人干等
+  const missingText = word.enrichState === 'failed' ? '获取失败，打开详情可重试'
+    : word.enrichState === 'translating' ? '翻译中…'
+    : '释义待补充';
   if (senses.length && (word.sensesManual || alignedWithSenses || !commonParts.length)) {
     // 一个词性一条：词性标签 + 该义项的中文，最多两条；
     // 中文重复的义项（v. 开始 / n. 开始）在列表里只留第一条，免得看着像重复
@@ -646,6 +725,16 @@ function renderRow({ entry, word }) {
     }
     const hidden = senses.length - shown.length;
     if (shown.length) {
+      // 义项中文有时会翻成「可胀缩的囊状容器」这种释义句，把「膀胱」这种常用说法挤掉。
+      // 整词译法（常见意思）没有被任何义项覆盖时，单独补一行放在最上面。
+      const gloss = String(word.meaningZh || '').trim();
+      const glossParts = gloss.split('；').map((x) => x.trim()).filter(Boolean);
+      const covered = glossParts.length > 0 && glossParts.every((g) => senseZhList.some((z) => z.includes(g) || g.includes(z)));
+      if (gloss && !covered) {
+        const line = el('div', { class: 'pos-line' });
+        line.appendChild(el('span', { class: 'meaning-zh', text: `常用：${gloss}` }));
+        body.appendChild(line);
+      }
       for (const s of shown) {
         const line = el('div', { class: 'pos-line sense' });
         const ab = posAbbr(s.pos);
@@ -661,7 +750,7 @@ function renderRow({ entry, word }) {
       const line = el('div', { class: 'pos-line' });
       const ab0 = posAbbr(senses[0].pos);
       if (ab0) line.appendChild(el('span', { class: `pos-tag ${posClass(ab0)}`, text: ab0 }));
-      line.appendChild(el('span', { class: 'meaning-zh muted', text: '释义待补充' }));
+      line.appendChild(el('span', { class: 'meaning-zh muted', text: missingText }));
       body.appendChild(line);
     }
   } else {
@@ -678,7 +767,7 @@ function renderRow({ entry, word }) {
     if (word.meaningZh) {
       posLine.appendChild(el('span', { class: 'meaning-zh', text: word.meaningZh }));
     } else if (shown === 0) {
-      posLine.appendChild(el('span', { class: 'meaning-zh muted', text: '释义待补充' }));
+      posLine.appendChild(el('span', { class: 'meaning-zh muted', text: missingText }));
     }
     body.appendChild(posLine);
   }
@@ -1793,9 +1882,9 @@ export function openSyncDialog() {
   syncSec.appendChild(syncInfo);
   const syncRow = el('div', { style: 'display:flex;gap:9px;align-items:center;flex-wrap:wrap' });
   const syncBtn = el('button', { class: 'btn btn-primary' });
-  syncBtn.innerHTML = icon('refresh', 15) + '<span>立即同步</span>';
-  const pullBtn = el('button', { class: 'btn btn-quiet', text: '从云端恢复' });
-  const pushBtn = el('button', { class: 'btn btn-quiet', text: '上传本机' });
+  syncBtn.innerHTML = icon('refresh', 15) + '<span>合并同步</span>';
+  const pullBtn = el('button', { class: 'btn btn-quiet', text: '用云端覆盖本机' });
+  const pushBtn = el('button', { class: 'btn btn-quiet', text: '用本机覆盖云端' });
   const syncMsg = el('span', { style: 'font-size:12px;color:var(--ink-3);flex:1;min-width:0' });
   syncRow.append(syncBtn, pullBtn, pushBtn);
   syncSec.append(syncRow, syncMsg);
@@ -1843,7 +1932,7 @@ export function openSyncDialog() {
         : `已登录：${auth.email}`;
       syncInfo.textContent = auth.lastSyncAt
         ? `上次同步：${relativeTime(auth.lastSyncAt)}。同步会把云端与这台设备的数据合并（权重取较大值），再整体回传。`
-        : '还没有同步过。建议先在一台设备上点「上传本机」，其他设备再点「立即同步」拉取。';
+        : '还没有同步过。建议先在一台设备上点「用本机覆盖云端」，其他设备再点「合并同步」。';
     } else {
       accInfo.textContent = '用邮箱注册一个账号，各设备登录同一个账号即可同步；'
         + '也可点「免注册使用（匿名）」，无需邮箱，仅本设备生效。';
@@ -1933,7 +2022,7 @@ export function openSyncDialog() {
   pullBtn.addEventListener('click', wrapBusy(pullBtn, async () => {
     if (!auth) throw new Error('请先登录');
     const ok = await confirmDialog({
-      title: '从云端恢复',
+      title: '用云端覆盖本机',
       message: '将用云端数据完整替换这台设备上的数据，本机未同步的内容会丢失。确定继续吗？',
       confirmText: '替换', danger: true,
     });
@@ -1952,7 +2041,7 @@ export function openSyncDialog() {
   pushBtn.addEventListener('click', wrapBusy(pushBtn, async () => {
     if (!auth) throw new Error('请先登录');
     const ok = await confirmDialog({
-      title: '上传本机',
+      title: '用本机覆盖云端',
       message: '将用这台设备的数据覆盖云端数据（其他设备之后再同步时会以云端为准）。确定继续吗？',
       confirmText: '上传', danger: true,
     });
@@ -2022,7 +2111,7 @@ export function openAboutDialog() {
   const books = getBooks();
   const canSeed = books.length === 1 && getEntriesOfBook(books[0].id).length === 0;
   const foot = el('div', { style: 'display:flex;gap:9px;align-items:center;width:100%' });
-  foot.appendChild(el('span', { style: 'font-size:11.5px;color:var(--ink-3);flex:1', text: 'v1.2.1.0 · 本地优先 · 离线可用' }));
+  foot.appendChild(el('span', { style: 'font-size:11.5px;color:var(--ink-3);flex:1', text: 'v1.2.2.0 · 本地优先 · 离线可用' }));
   if (canSeed) {
     const demoBtn = el('button', { class: 'btn btn-quiet', text: '载入示例数据' });
     demoBtn.addEventListener('click', async () => {
@@ -2146,12 +2235,17 @@ export function openGistDialog() {
   syncSec.appendChild(el('h3', { text: '2 · 同步' }));
   const syncRow = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
   const syncBtn = el('button', { class: 'btn btn-primary' });
-  syncBtn.innerHTML = icon('sync', 15) + '<span>立即同步</span>';
-  const pullBtn = el('button', { class: 'btn btn-quiet', text: '从云端恢复' });
-  const pushBtn = el('button', { class: 'btn btn-quiet', text: '上传本机' });
+  syncBtn.innerHTML = icon('sync', 15) + '<span>合并同步</span>';
+  const pullBtn = el('button', { class: 'btn btn-quiet', text: '用云端覆盖本机' });
+  const pushBtn = el('button', { class: 'btn btn-quiet', text: '用本机覆盖云端' });
   const syncNote = el('p', { class: 'muted', text: '' });
+  // 常驻说明：三个按钮的差别就写在下面，不用去翻文档
+  const syncHint = el('p', {
+    class: 'muted',
+    text: '注：合并同步——云端与这台设备互相补齐；用本机覆盖云端会整份替换云端，用云端覆盖本机会整份替换本机。',
+  });
   syncRow.append(syncBtn, pullBtn, pushBtn);
-  syncSec.append(syncRow, syncNote);
+  syncSec.append(syncRow, syncNote, syncHint);
   body.appendChild(syncSec);
 
   /* 3. 说明 */
@@ -2203,6 +2297,7 @@ export function openGistDialog() {
         const r = await connectGist(tokenInput.value);
         st = gistState();
         tokenInput.value = '';
+        renderTopbar();   // 让主界面的「一键同步」立刻变成可用状态
         toast(`已连接：@${r.login}`, 'success');
       } catch (e) {
         connNote.textContent = e.message;
@@ -2221,6 +2316,7 @@ export function openGistDialog() {
     disconnectGist();
     st = gistState();
     paint();
+    renderTopbar();
     toast('已断开');
   });
 
@@ -2240,8 +2336,8 @@ export function openGistDialog() {
 
   pullBtn.addEventListener('click', async () => {
     const ok = await confirmDialog({
-      title: '从云端恢复',
-      message: '将用云端的备份覆盖本机数据。本机自上次同步之后的改动会丢失，建议先「上传本机」或导出备份。',
+      title: '用云端覆盖本机',
+      message: '将用云端的备份覆盖本机数据。本机自上次同步之后的改动会丢失，建议先「用本机覆盖云端」或导出备份。',
       confirmText: '覆盖本机',
       danger: true,
     });
@@ -2261,8 +2357,8 @@ export function openGistDialog() {
 
   pushBtn.addEventListener('click', async () => {
     const ok = await confirmDialog({
-      title: '上传本机',
-      message: '将用本机当前数据覆盖云端的备份。其它设备下次「从云端恢复」时会拿到这一份。',
+      title: '用本机覆盖云端',
+      message: '将用本机当前数据覆盖云端的备份，云端原有的内容会被整份替换。其它设备下次「用云端覆盖本机」时会拿到这一份。',
       confirmText: '上传',
     });
     if (!ok) return;

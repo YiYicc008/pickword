@@ -1557,3 +1557,19 @@ a { color: var(--accent); }
   display: inline-flex; align-items: center; justify-content: center;
   cursor: help;
 }
+
+/* ==================== 一键云同步 ==================== */
+
+/* 同步进行中：图标转起来（手机上按钮文字被隐藏，只能靠这个知道正在同步） */
+#btn-sync-all.syncing svg { animation: spin .7s linear infinite; }
+#btn-sync-all.syncing { opacity: .72; }
+
+@media (max-width: 760px) {
+  /* 顶栏按钮在手机上收成图标，给足触控高度，避免「看得到点不准」 */
+  .topbar-actions .segmented button { min-height: 34px; }
+  .topbar-actions .btn { min-height: 36px; }
+}
+
+/* 未开通云服务时的一键同步：看得到、点得动，但不生效 */
+.btn.is-disabled { opacity: .45; }
+.btn.is-disabled:hover { background: transparent; color: var(--ink-3); }

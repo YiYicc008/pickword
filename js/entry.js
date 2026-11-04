@@ -19,6 +19,34 @@ const splitTerms = (raw) =>
     .map((s) => s.trim())
     .filter(Boolean);
 
+/**
+ * 限制同时进行的补全请求数。
+ * 一次录入多个单词时，原来是把所有请求一起打出去：免费词典接口对并发很敏感，
+ * 实测 4 个词并发要 8~11 秒、还有 1 个直接失败；限成 2 路之后既快又稳。
+ */
+function runLimited(tasks, limit, onIdle) {
+  const queue = tasks.slice();
+  let running = 0;
+  let finished = 0;
+  let fired = false;
+  const done = () => {
+    finished++;
+    if (finished === tasks.length && !fired) { fired = true; if (onIdle) onIdle(); }
+  };
+  const pump = () => {
+    while (running < limit && queue.length) {
+      const task = queue.shift();
+      running++;
+      Promise.resolve()
+        .then(task)
+        .catch(() => {})
+        .finally(() => { running--; done(); pump(); });
+    }
+  };
+  if (!tasks.length) { if (onIdle) onIdle(); return; }
+  pump();
+}
+
 export function openAddWordDialog({ preselectBookId = null, initialTerm = '' } = {}) {
   const books = getBooks();
   const selected = new Set();
@@ -412,6 +440,8 @@ export function openAddWordDialog({ preselectBookId = null, initialTerm = '' } =
 
     const ids = [...selected];
     const created = [];
+    const tasks = [];
+    const missing = [];
     for (const term of parts) {
       const res = addTerm(term, ids);
       if (!res) continue;
@@ -426,20 +456,59 @@ export function openAddWordDialog({ preselectBookId = null, initialTerm = '' } =
           audio: data.audio || res.word.audio,
           pos: data.pos?.length ? data.pos : res.word.pos,
           senses: data.senses?.length ? data.senses : res.word.senses,
-          meaningZh: data.meaningZh || res.word.meaningZh,
+          // 「常见意思」优先用整词翻译（bladder → 膀胱），义项翻译只作补充
+          meaningZh: res.word.meaningZh || data.meaningZh,
           enrichState: data.enrichState || 'done',
           // 记下「词典/AI 给的原始顺序」，用户把卡片改回这个顺序就算没改过
           autoSig: sensesSig(data.senses || []),
         });
       };
-      if (cached?.data) apply(cached.data);
-      else if (cached?.pending) cached.promise.then(apply).catch(() => {});
-      else if (getSettings().autoEnrich && looksEnglish(term)) {
-        enrichTerm(term, { aiClient: aiClient(), useDictApi: true }).then(apply).catch(() => {});
+      // 没拿到任何中文就记一笔，录入结束后统一提示，不再「默默什么都没有」
+      const check = (data) => {
+        const hasZh = Boolean(data && (data.meaningZh || (data.senses || []).some((x) => x.zh)));
+        if (!hasZh) missing.push(term);
+      };
+      // 用「惰性启动」的写法：任务真正轮到自己时才发请求，
+      // 否则下面的并发池只是排了 then，请求还是同一瞬间全打出去
+      const fill = (start) => () => start().then((data) => { apply(data); check(data); });
+      const scheduled = getSettings().autoEnrich && looksEnglish(term);
+      // 整词译法（膀胱这种）先发出去：它既用于「先出一行中文」，
+      // 也交给后面的补全流程当「常见意思」，同一个请求不重复发
+      const glossP = (scheduled && hasAI()) ? translateWord(term).catch(() => '') : null;
+
+      if (cached?.data) { apply(cached.data); check(cached.data); }
+      else if (cached?.pending) {
+        updateWord(res.word.id, { enrichState: 'translating' });
+        tasks.push(fill(() => cached.promise.catch(() => null)));
+      } else if (scheduled) {
+        updateWord(res.word.id, { enrichState: 'translating' });
+        tasks.push(fill(() => enrichTerm(term, { aiClient: aiClient(), useDictApi: true, glossPromise: glossP })));
+      } else {
+        updateWord(res.word.id, { enrichState: 'manual' });
+      }
+
+      // 整词中文一到就写进列表（通常 1 秒内）；音标与义项稍后补齐
+      if (glossP) {
+        const id = res.word.id;
+        glossP.then((out) => {
+          const z = String(out || '').trim();
+          if (!z) return;
+          const cur = getWordByTerm(term);
+          if (cur && !cur.meaningZh) updateWord(id, { meaningZh: z });
+        }).catch(() => {});
       }
     }
 
     if (!created.length) { toast('添加失败', 'error'); return; }
+
+    // 多词一起录入时最多两路并发，避免免费接口把并发当成刷量
+    runLimited(tasks, 2, () => {
+      const uniq = Array.from(new Set(missing));
+      if (!uniq.length) return;
+      setTimeout(() => {
+        toast(`${uniq.length} 个单词没取到中文释义，可点工具栏「补全释义」重试`, 'default', 4500);
+      }, 2200);
+    });
 
     const first = created[0].word;
     vs.highlightId = first.id;
