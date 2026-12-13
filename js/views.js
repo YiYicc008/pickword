@@ -3,6 +3,7 @@
 import {
   getBooks, getBook, getEntriesOfBook, getEntry, getWord, bookStats,
   addTerm, removeEntry, adjustWeight, updateWord, updateBook, deleteBook,
+  copyEntriesToBooks, moveEntriesToBooks, removeEntries, getEntryById,
   clearBook, createBook, getLinks, addLink, removeLink, getBooksOfWord,
   getSettings, updateSettings, exportJSON, importJSON, REL_TYPES,
   getWordByTerm, DEMO_MODE,
@@ -544,11 +545,232 @@ async function refetchAll(bookId) {
 
 let syncFillButton = () => {};
 
+/* ==================== 选词模式 ==================== */
+
+let selMode = false;
+let selBookId = null;
+const selIds = new Set();        // 选中的是词条（entry）：权重按单词本各自计算
+let longPressAt = 0;             // 长按进入选词后，抑制随之而来的那次点击
+
+function selectionReset() {
+  selMode = false;
+  selBookId = null;
+  selIds.clear();
+}
+
+function enterSelectMode(entryId = null) {
+  selMode = true;
+  selBookId = vs.bookId;
+  selIds.clear();
+  if (entryId) selIds.add(entryId);
+  renderToolbar();
+  renderListOnly();
+}
+
+function exitSelectMode() {
+  if (!selMode) return;
+  selectionReset();
+  renderToolbar();
+  renderListOnly();
+}
+
+function toggleSelected(entryId) {
+  if (selIds.has(entryId)) selIds.delete(entryId);
+  else selIds.add(entryId);
+  renderToolbar();       // 「全选 / 取消全选」要跟着变
+  renderListOnly();
+}
+
+/** 右键（鼠标）或长按（触摸）某一行：进入选词模式并选中这一行 */
+function selectByGesture(entryId) {
+  longPressAt = Date.now();
+  if (!selMode) enterSelectMode(entryId);
+  else toggleSelected(entryId);      // 已经在选词模式里：右键/长按再点一次就是取消
+}
+
+/** 触摸长按：滑动超过 10px 或抬手就取消 */
+function attachLongPress(row, entryId) {
+  let timer = null;
+  let sx = 0;
+  let sy = 0;
+  const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  row.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') return;          // 鼠标用右键，不长按
+    if (e.button && e.button !== 0) return;
+    if (e.target.closest('button, a, input, textarea')) return;
+    sx = e.clientX; sy = e.clientY;
+    cancel();
+    timer = setTimeout(() => { timer = null; selectByGesture(entryId); }, 480);
+  });
+  row.addEventListener('pointermove', (e) => {
+    if (!timer) return;
+    if (Math.abs(e.clientX - sx) > 10 || Math.abs(e.clientY - sy) > 10) cancel();
+  });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(ev, cancel);
+}
+
+/** 选择单词本的弹窗（复制到 / 移动到） */
+function openBookPickerDialog({ title, hint, confirmText, onConfirm }) {
+  const others = getBooks().filter((b) => b.id !== vs.bookId);
+  if (!others.length) {
+    toast('还没有其它单词本：先在左侧栏新建一个', 'default', 3600);
+    return;
+  }
+  const picked = new Set();
+  const body = el('div', {});
+  if (hint) {
+    body.appendChild(el('p', {
+      style: 'font-size:12.5px;line-height:1.7;color:var(--ink-3);margin:0 0 12px',
+      text: hint,
+    }));
+  }
+  const list = el('div', { class: 'pick-list' });
+  for (const b of others) {
+    const item = el('button', { class: 'pick-item', 'aria-pressed': 'false', type: 'button' });
+    const box = el('span', { class: 'pick-box' });
+    box.innerHTML = icon('check', 12);
+    item.append(
+      box,
+      el('span', { class: 'pick-dot', style: `background:${b.color}` }),
+      el('span', { class: 'pick-name', text: b.name }),
+      el('span', { class: 'sel-count', text: String(getEntriesOfBook(b.id).length) })
+    );
+    item.addEventListener('click', () => {
+      if (picked.has(b.id)) picked.delete(b.id);
+      else picked.add(b.id);
+      item.classList.toggle('on', picked.has(b.id));
+      item.setAttribute('aria-pressed', String(picked.has(b.id)));
+      ok.disabled = !picked.size;
+    });
+    list.appendChild(item);
+  }
+  body.appendChild(list);
+
+  const foot = el('div', { style: 'display:flex;gap:9px;width:100%;justify-content:flex-end' });
+  const cancel = el('button', { class: 'btn btn-quiet', text: '取消' });
+  const ok = el('button', { class: 'btn btn-primary', text: confirmText || '确定' });
+  ok.disabled = true;
+  foot.append(cancel, ok);
+
+  const ref = openModal({ title, body, footer: foot });
+  cancel.addEventListener('click', () => ref.close());
+  ok.addEventListener('click', () => {
+    const ids = [...picked];
+    if (!ids.length) return;
+    ref.close();
+    onConfirm(ids);
+  });
+}
+
+function copySelectedTo() {
+  if (!selIds.size) return;
+  openBookPickerDialog({
+    title: '复制到',
+    hint: `把选中的 ${selIds.size} 个单词复制到所选的单词本。目标里已经有同一个词时，权重相加`
+      + `（例如目标里是 3、要复制过去的权重是 2 → 变成 5）。`,
+    confirmText: '复制',
+    onConfirm: (bookIds) => {
+      const r = copyEntriesToBooks([...selIds], bookIds);
+      const names = bookIds.map((id) => getBook(id)?.name).filter(Boolean);
+      selectionReset();
+      renderToolbar();
+      renderListOnly();
+      renderSidebar();
+      toast(`已复制 ${r.copied} 条到「${names.join('、')}」`, 'success', 3200);
+    },
+  });
+}
+
+function moveSelectedTo() {
+  if (!selIds.size) return;
+  openBookPickerDialog({
+    title: '移动到',
+    hint: `把选中的 ${selIds.size} 个单词移到所选的单词本：目标里没有就新建，已有则权重相加，`
+      + `然后从当前单词本里移除。`,
+    confirmText: '移动',
+    onConfirm: (bookIds) => {
+      const r = moveEntriesToBooks([...selIds], bookIds);
+      const names = bookIds.map((id) => getBook(id)?.name).filter(Boolean);
+      selectionReset();
+      renderToolbar();
+      renderListOnly();
+      renderSidebar();
+      toast(`已移动 ${r.copied} 条到「${names.join('、')}」`, 'success', 3200);
+    },
+  });
+}
+
+async function deleteSelected() {
+  const n = selIds.size;
+  if (!n) return;
+  const bookName = getBook(vs.bookId)?.name || '当前单词本';
+  const ok = await confirmDialog({
+    title: '删除所选',
+    message: `从「${bookName}」删除这 ${n} 个单词？该词在其他单词本中的记录不受影响。`,
+    confirmText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+  const removed = removeEntries([...selIds]);
+  selectionReset();
+  renderToolbar();
+  renderListOnly();
+  renderSidebar();
+  toast(`已删除 ${removed} 个词条`, 'default', 2400);
+}
+
+/** 选词模式下的工具栏 */
+function renderSelectToolbar(bar) {
+  bar.classList.add('is-selecting');
+  for (const id of [...selIds]) if (!getEntryById(id)) selIds.delete(id);   // 数据变过就清掉失效的
+  const items = listData();
+  const allOn = items.length > 0 && items.every((x) => selIds.has(x.entry.id));
+
+  const exitBtn = el('button', { class: 'btn btn-quiet btn-sm', id: 'btn-exit-select' });
+  exitBtn.innerHTML = icon('x', 14) + '<span>退出选词</span>';
+  exitBtn.addEventListener('click', exitSelectMode);
+  bar.appendChild(exitBtn);
+
+  const allBtn = el('button', { class: 'btn btn-quiet btn-sm', id: 'btn-select-all' });
+  allBtn.innerHTML = icon('check', 14) + `<span>${allOn ? '取消全选' : '全选'}</span>`;
+  allBtn.addEventListener('click', () => {
+    if (allOn) selIds.clear();
+    else for (const x of items) selIds.add(x.entry.id);
+    renderToolbar();
+    renderListOnly();
+  });
+  bar.appendChild(allBtn);
+
+  bar.append(
+    el('span', { class: 'spacer' }),
+    el('span', { class: 'sel-count', id: 'sel-count', text: `已选 ${selIds.size}` })
+  );
+
+  const copyBtn = el('button', { class: 'btn btn-quiet btn-sm', id: 'btn-copy-to' });
+  copyBtn.innerHTML = icon('copy', 14) + '<span>复制到</span>';
+  copyBtn.addEventListener('click', copySelectedTo);
+  const moveBtn = el('button', { class: 'btn btn-quiet btn-sm', id: 'btn-move-to' });
+  moveBtn.innerHTML = icon('arrowUp', 14) + '<span>移动到</span>';
+  moveBtn.addEventListener('click', moveSelectedTo);
+  const delBtn = el('button', { class: 'btn btn-quiet btn-sm btn-danger-soft', id: 'btn-delete-sel' });
+  delBtn.innerHTML = icon('trash', 14) + '<span>删除</span>';
+  delBtn.addEventListener('click', deleteSelected);
+
+  for (const b of [copyBtn, moveBtn, delBtn]) {
+    b.disabled = !selIds.size;
+    bar.appendChild(b);
+  }
+}
+
 export function renderToolbar() {
   const bar = $('#toolbar');
   bar.innerHTML = '';
+  bar.classList.remove('is-selecting');
+  // 换了单词本或切到词云，选词模式自动退出
+  if (selMode && (vs.view !== 'list' || selBookId !== vs.bookId)) selectionReset();
   if (vs.view !== 'list') { bar.style.display = 'none'; return; }
   bar.style.display = '';
+  if (selMode) { renderSelectToolbar(bar); return; }
 
   const searchWrap = el('div', { class: 'search-box' });
   searchWrap.innerHTML = icon('search', 16);
@@ -579,6 +801,14 @@ export function renderToolbar() {
   bar.appendChild(select);
 
   bar.appendChild(el('div', { class: 'spacer' }));
+
+  if (getEntriesOfBook(vs.bookId).length) {
+    const selBtn = el('button', { class: 'btn btn-quiet btn-sm', id: 'btn-select-mode' });
+    selBtn.innerHTML = icon('check', 14) + '<span>选择单词</span>';
+    selBtn.title = '进入选词模式：可批量复制、移动或删除';
+    selBtn.addEventListener('click', () => enterSelectMode());
+    bar.appendChild(selBtn);
+  }
 
   const fillHost = el('span', { id: 'fill-host' });
   bar.appendChild(fillHost);
@@ -678,12 +908,22 @@ export function renderListOnly() {
 
 function renderRow({ entry, word }) {
   const row = el('div', { class: 'word-row', 'data-word': word.id, 'data-entry': entry.id });
+  const inSel = selMode && selBookId === vs.bookId;
+  if (inSel) {
+    row.classList.add('sel');
+    if (selIds.has(entry.id)) row.classList.add('checked');
+  }
   if (vs.highlightId === word.id) {
     row.classList.add('flash');
     setTimeout(() => { vs.highlightId = null; }, 1600);
   }
 
   const main = el('div', { class: 'word-main' });
+  if (inSel) {
+    const box = el('span', { class: `sel-box${selIds.has(entry.id) ? ' on' : ''}`, 'aria-hidden': 'true' });
+    box.innerHTML = icon('check', 12);
+    main.appendChild(box);
+  }
   const term = el('span', {
     class: `word-term${word.term.includes(' ') ? ' is-phrase' : ''}`,
     text: word.term,
@@ -805,7 +1045,25 @@ function renderRow({ entry, word }) {
   side.appendChild(acts);
 
   row.append(main, body, side);
-  row.addEventListener('click', () => openWordDetail(word.id, vs.bookId));
+
+  if (inSel) {
+    row.addEventListener('click', (e) => {
+      e.preventDefault();
+      toggleSelected(entry.id);
+    });
+  } else {
+    row.addEventListener('click', () => {
+      // 刚长按进入选词的那一下不要顺手打开详情
+      if (Date.now() - longPressAt < 700) return;
+      openWordDetail(word.id, vs.bookId);
+    });
+  }
+  // 鼠标右键：进入选词并选中这一个（再次右键则取消）
+  row.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    selectByGesture(entry.id);
+  });
+  if (!inSel) attachLongPress(row, entry.id);
   return row;
 }
 
@@ -2111,7 +2369,7 @@ export function openAboutDialog() {
   const books = getBooks();
   const canSeed = books.length === 1 && getEntriesOfBook(books[0].id).length === 0;
   const foot = el('div', { style: 'display:flex;gap:9px;align-items:center;width:100%' });
-  foot.appendChild(el('span', { style: 'font-size:11.5px;color:var(--ink-3);flex:1', text: 'v1.2.2.0 · 本地优先 · 离线可用' }));
+  foot.appendChild(el('span', { style: 'font-size:11.5px;color:var(--ink-3);flex:1', text: 'v1.2.3.0 · 本地优先 · 离线可用' }));
   if (canSeed) {
     const demoBtn = el('button', { class: 'btn btn-quiet', text: '载入示例数据' });
     demoBtn.addEventListener('click', async () => {

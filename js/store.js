@@ -314,6 +314,89 @@ export function removeEntry(entryId) {
   commit('entries');
 }
 
+/* ---------------- 批量：复制 / 移动 / 删除 ---------------- */
+
+export const getEntryById = (id) => state.entries.find((e) => e.id === id) || null;
+
+/** 把一条词条加到某个单词本：已有则权重相加，没有则按原权重新建 */
+function addEntryWeight(bookId, source, now) {
+  let entry = index.entriesByBookWord.get(`${bookId}|${source.wordId}`);
+  if (entry) {
+    entry.weight += source.weight;
+    entry.lastAddedAt = now;
+    return entry;
+  }
+  entry = {
+    id: uid('e'),
+    bookId,
+    wordId: source.wordId,
+    weight: source.weight,
+    firstAddedAt: now,
+    lastAddedAt: now,
+  };
+  state.entries.push(entry);
+  // 同一批里可能还要查它，先把索引补上
+  index.entriesByBookWord.set(`${bookId}|${source.wordId}`, entry);
+  if (!index.entriesByBook.has(bookId)) index.entriesByBook.set(bookId, []);
+  index.entriesByBook.get(bookId).push(entry);
+  return entry;
+}
+
+/**
+ * 复制到若干单词本（权重按「相加」处理）。
+ * 例：A 里权重 2，B 里已有该词权重 3 → 复制后 B 为 5。
+ * 目标里包含单词原来所在的本时跳过（自己复制给自己没有意义）。
+ */
+export function copyEntriesToBooks(entryIds, bookIds) {
+  const targets = [...new Set(bookIds || [])].filter((id) => id && getBook(id));
+  const sources = (entryIds || []).map(getEntryById).filter(Boolean);
+  if (!targets.length || !sources.length) return { copied: 0, books: 0 };
+  const now = Date.now();
+  let copied = 0;
+  for (const src of sources) {
+    for (const bookId of targets) {
+      if (bookId === src.bookId) continue;
+      addEntryWeight(bookId, src, now);
+      copied++;
+    }
+  }
+  if (copied) commit('entries');
+  return { copied, books: targets.length };
+}
+
+/** 移动到若干单词本：复制之后，再从原单词本移除 */
+export function moveEntriesToBooks(entryIds, bookIds) {
+  const targets = [...new Set(bookIds || [])].filter((id) => id && getBook(id));
+  if (!targets.length) return { copied: 0, books: 0 };
+  const res = copyEntriesToBooks(entryIds, targets);
+  const targetSet = new Set(targets);
+  const drop = new Set();
+  for (const id of entryIds || []) {
+    const e = getEntryById(id);
+    if (e && !targetSet.has(e.bookId)) drop.add(id);
+  }
+  if (drop.size) {
+    state.entries = state.entries.filter((e) => !drop.has(e.id));
+    pruneOrphanWords();
+    commit('entries');
+  }
+  return res;
+}
+
+/** 批量移除词条（只影响它们各自所在的单词本） */
+export function removeEntries(entryIds) {
+  const set = new Set(entryIds || []);
+  if (!set.size) return 0;
+  const before = state.entries.length;
+  state.entries = state.entries.filter((e) => !set.has(e.id));
+  const removed = before - state.entries.length;
+  if (removed) {
+    pruneOrphanWords();
+    commit('entries');
+  }
+  return removed;
+}
+
 /* ---------------- 关系与词团 ---------------- */
 
 export function addLink(a, b, type = 'custom', note = '') {
